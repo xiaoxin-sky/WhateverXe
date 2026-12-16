@@ -46,9 +46,9 @@ void mockResumeCs(void *, uint32_t e) { ++csResumes[e]; }
 namespace {
 ''' + body + r'''
 }
-alignas(16) uint8_t em[0x40], accel[0x1300], rcsCtx[0x100], bcsCtx[0x100], rcsChan[0x40], bcsChan[0x40];
+alignas(16) uint8_t em[0x40], accel[0x1300], schedBuf[0xD00], rcsCs[0x1C80], bcsCs[0x1C80];
+alignas(16) uint8_t rcsItem[0x40], bcsItem[0x40], rcsCtx[0x100], bcsCtx[0x100], rcsChan[0x40], bcsChan[0x40];
 uintptr_t schedVtab[0x200 / 8];
-uintptr_t *schedObj = schedVtab;
 void resetCounters() {
     pauses = resumes = 0;
     memset(halts, 0, sizeof(halts));
@@ -57,6 +57,8 @@ void resetCounters() {
     memset(activeCtx0, 0, sizeof(activeCtx0));
     memset(activeCtx1, 0, sizeof(activeCtx1));
     memset(activeElapsed, 0, sizeof(activeElapsed));
+    memset(rcsCs, 0, sizeof(rcsCs));
+    memset(bcsCs, 0, sizeof(bcsCs));
 }
 int main() {
     tglOrigEventTimeout = reinterpret_cast<uintptr_t>(&origEventTimeout);
@@ -68,12 +70,17 @@ int main() {
     schedVtab[0x180 / 8] = reinterpret_cast<uintptr_t>(&mockResume);
     schedVtab[0x188 / 8] = reinterpret_cast<uintptr_t>(&mockPrepare);
     schedVtab[0x198 / 8] = reinterpret_cast<uintptr_t>(&mockGetActive);
+    *reinterpret_cast<uintptr_t **>(schedBuf) = schedVtab;
+    *reinterpret_cast<void **>(schedBuf + 0xCA0) = rcsCs;
+    *reinterpret_cast<void **>(schedBuf + 0xCA8) = bcsCs;
     *reinterpret_cast<uint8_t **>(em + 0x10) = accel;
-    *reinterpret_cast<void **>(accel + 0x1250) = &schedObj;
+    *reinterpret_cast<void **>(accel + 0x1250) = schedBuf;
     uint64_t flags = 0; int32_t dmin = 48, dmax = 55;
     memcpy(accel + 0x1190, &flags, sizeof(flags));
     memcpy(accel + 0x11A0, &dmin, sizeof(dmin));
     memcpy(accel + 0x11A4, &dmax, sizeof(dmax));
+    *reinterpret_cast<void **>(rcsItem) = rcsCtx;
+    *reinterpret_cast<void **>(bcsItem) = bcsCtx;
     *reinterpret_cast<void **>(rcsCtx + 0xB8) = rcsChan;
     *reinterpret_cast<void **>(bcsCtx + 0xB8) = bcsChan;
     *reinterpret_cast<uint32_t *>(rcsChan + 0x20) = 19;
@@ -108,11 +115,42 @@ int main() {
     assert(pauses == 1 && resumes == 0 && halts[0] == 1 && csResumes[0] == 0 && prepares[0] == 1);
     assert(tglEventTimeoutState.fallbackRepeated == 1);
 
-    // 5. Both RCS and BCS idle -> resumes cleanly and returns nullptr.
+    // 5. WaitQueue deadlock on RCS (both getActiveContexts == nullptr):
+    //    1st timeout records waitMask and returns nullptr; 2nd rescues RCS WaitQueue[1] into fExecList.
     resetCounters(); clockNow = 200000; origAdvance = 3200; origReturn = nullptr;
+    uint64_t rcsMask = 1ULL << 1;
+    memcpy(rcsCs + 0x3C0, &rcsMask, 8);
+    void *pRcsItem = rcsItem;
+    memcpy(rcsCs + 0x1400 + 1 * 32, &pRcsItem, sizeof(pRcsItem));
+    assert(tglEventTimeout(em, 1) == nullptr);
+    assert(tglEventTimeoutState.lastRcsWaitMask == rcsMask && resumes == 1);
+    pauses = resumes = 0; memset(halts, 0, sizeof(halts)); memset(csResumes, 0, sizeof(csResumes)); memset(prepares, 0, sizeof(prepares));
+    clockNow += 100;
+    assert(tglEventTimeout(em, 1) == rcsChan);
+    assert(pauses == 1 && resumes == 0 && halts[0] == 1 && csResumes[0] == 0 && prepares[0] == 1);
+    assert(tglEventTimeoutState.fallbackWaitQueue == 1);
+    void *promoted = nullptr; memcpy(&promoted, rcsCs + 0x30, sizeof(promoted));
+    assert(promoted == rcsItem);
+
+    // 6. WaitQueue deadlock on BCS while RCS is completely empty -> 2nd RCS timeout rescues BCS WaitQueue[24].
+    resetCounters(); clockNow = 300000; origAdvance = 3200; origReturn = nullptr;
+    uint64_t bcsMask = 1ULL << 24;
+    memcpy(bcsCs + 0x3C0, &bcsMask, 8);
+    void *pBcsItem = bcsItem;
+    memcpy(bcsCs + 0x1400 + 24 * 32, &pBcsItem, sizeof(pBcsItem));
+    assert(tglEventTimeout(em, 1) == nullptr);
+    assert(tglEventTimeoutState.lastBcsWaitMask == bcsMask && resumes == 1);
+    pauses = resumes = 0; memset(halts, 0, sizeof(halts)); memset(csResumes, 0, sizeof(csResumes)); memset(prepares, 0, sizeof(prepares));
+    clockNow += 100;
+    assert(tglEventTimeout(em, 1) == bcsChan);
+    assert(pauses == 1 && resumes == 0 && halts[0] == 1 && csResumes[0] == 1 && halts[1] == 1 && csResumes[1] == 0 && prepares[1] == 1);
+    assert(tglEventTimeoutState.fallbackWaitQueue == 2);
+
+    // 7. Both RCS and BCS completely idle everywhere -> resumes cleanly and returns nullptr.
+    resetCounters(); clockNow = 400000; origAdvance = 3200; origReturn = nullptr;
     assert(tglEventTimeout(em, 1) == nullptr);
     assert(pauses == 1 && resumes == 1 && halts[0] == 1 && csResumes[0] == 1 && halts[1] == 1 && csResumes[1] == 1);
-    puts("PASS: production eventTimeout wrapper: passthrough, early-null, Reason4-BCS, Reason5-repeat, idle-clean");
+    puts("PASS: production eventTimeout wrapper: passthrough, early-null, Reason4-BCS, Reason5-repeat, WaitQueue-RCS/BCS, idle-clean");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wxe-event-timeout-') as d:
@@ -147,6 +185,11 @@ if len(sys.argv) > 1:
         ('resumeHead', 'resumeOffset', header),
         ('getActiveHead', 'getActiveOffset', header),
         ('prepareResetHead', 'prepareResetOffset', header),
+        ('cs5GetActiveSlotBytes', 'cs5GetActiveSlotOffset', header),
+        ('moveWaitEntryBytes', 'moveWaitEntryOffset', header),
+        ('moveWaitRevBytes', 'moveWaitRevOffset', header),
+        ('moveWaitMaskBytes', 'moveWaitMaskOffset', header),
+        ('evalWaitClearBytes', 'evalWaitClearOffset', header),
     ]:
         want = array(src, name); assert read(const(header, at), len(want)) == want, name
     assert read(const(header, 'lutOffset'), 64) == array(wait_header, 'table')

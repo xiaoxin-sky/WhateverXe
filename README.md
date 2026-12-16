@@ -202,10 +202,10 @@ continuously. The fix changes the driver's code in memory after macOS has
 validated its signature; the installed file and its signature are unchanged.
 The optional `-wex-no-posh-free` argument keeps the driver's original behavior.
 
-For 60 seconds after WEX recovers from a GPU hang on Big Sur, Sequoia or Tahoe,
+For 300 seconds after WEX recovers from a GPU hang on Big Sur, Sequoia or Tahoe,
 the GPU no longer waits for other work queued on the same engine. Otherwise the
 first hang can repeat on every following frame and freeze the screen. During
-that minute, a window can briefly show an unfinished frame. The optional
+that window, a window can briefly show an unfinished frame. The optional
 `-wex-strict-gpu-wait` argument keeps the driver's original waits.
 
 Temporary development diagnostic: `-wex-adlp-readout` captures ADL-P boot resources while keeping GPU driver admission disabled. It is not required for supported hardware.

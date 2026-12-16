@@ -28,7 +28,7 @@ constexpr uint32_t tableOffset = 0xBE900;    // IG_STAMP_INDEX_TO_HWCS_LUT
 constexpr uint32_t tableSize = 64;
 constexpr uint32_t lastIndex = 0x3B;         // donor: index > 59 has no engine table entry
 constexpr uint32_t singleChannelMask = 0x18000; // SingleChannelIndex bits in owner+0x1190
-constexpr uint64_t windowNs = 60ULL * 1000 * 1000 * 1000;
+constexpr uint64_t windowNs = 300ULL * 1000 * 1000 * 1000;
 
 // Prologue copied by the Lilu trampoline: push/mov/push only, no RIP-relative.
 constexpr uint8_t waitHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x38};

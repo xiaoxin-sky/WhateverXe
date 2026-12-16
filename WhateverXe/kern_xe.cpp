@@ -398,6 +398,11 @@ void *tglEventTimeout(void *em,int32_t stampIdx) {
 	auto resumeCsFn=FunctionCast(static_cast<EngineFn>(nullptr),tglResumeStreamer);
 
 	pauseFn(scheduler);
+	void *rcsStreamer=TGLEventTimeout::streamerForEngine(scheduler,TGLEventTimeout::rcsEngine);
+	void *bcsStreamer=TGLEventTimeout::streamerForEngine(scheduler,TGLEventTimeout::bcsEngine);
+	tglEventTimeoutState.lastRcsWaitMask=TGLEventTimeout::readWaitMask(rcsStreamer);
+	tglEventTimeoutState.lastBcsWaitMask=TGLEventTimeout::readWaitMask(bcsStreamer);
+
 	haltFn(scheduler,engine);
 	void *ctx0=nullptr,*ctx1=nullptr;uint64_t elapsedNs=0;
 	getActiveFn(scheduler,engine,&ctx0,&elapsedNs,&ctx1);
@@ -412,6 +417,19 @@ void *tglEventTimeout(void *em,int32_t stampIdx) {
 		tglEventTimeoutState.lastNullAt[engine]=0;
 		prepareResetFn(scheduler,engine);
 		return ctxChannel;
+	}
+	if (!ctx0 && !ctx1 && streak>=TGLEventTimeout::repeatThreshold) {
+		TGLEventTimeout::Action rescueAct=TGLEventTimeout::Action::None;
+		void *cs=TGLEventTimeout::streamerForEngine(scheduler,engine);
+		if (void *rescued=TGLEventTimeout::rescueStreamer(cs,stampIdx,rescueAct)) {
+			++tglEventTimeoutState.fallbackWaitQueue;
+			tglEventTimeoutState.lastAction=static_cast<uint32_t>(rescueAct);
+			tglEventTimeoutState.lastChannelStamp=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(rescued)+0x20);
+			tglEventTimeoutState.consecutiveNulls[engine]=0;
+			tglEventTimeoutState.lastNullAt[engine]=0;
+			prepareResetFn(scheduler,engine);
+			return rescued;
+		}
 	}
 	resumeCsFn(scheduler,engine);
 
@@ -431,14 +449,26 @@ void *tglEventTimeout(void *em,int32_t stampIdx) {
 			prepareResetFn(scheduler,TGLEventTimeout::bcsEngine);
 			return bcsChannel;
 		}
+		if (!bcsCtx0 && !bcsCtx1 && streak>=TGLEventTimeout::repeatThreshold) {
+			TGLEventTimeout::Action rescueAct=TGLEventTimeout::Action::None;
+			if (void *rescued=TGLEventTimeout::rescueStreamer(bcsStreamer,-1,rescueAct)) {
+				++tglEventTimeoutState.fallbackWaitQueue;
+				tglEventTimeoutState.lastAction=static_cast<uint32_t>(rescueAct);
+				tglEventTimeoutState.lastChannelStamp=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(rescued)+0x20);
+				tglEventTimeoutState.consecutiveNulls[engine]=0;
+				tglEventTimeoutState.lastNullAt[engine]=0;
+				prepareResetFn(scheduler,TGLEventTimeout::bcsEngine);
+				return rescued;
+			}
+		}
 		resumeCsFn(scheduler,TGLEventTimeout::bcsEngine);
 	}
 	resumeFn(scheduler);
 	return nullptr;
 }
 bool tglEventTimeoutSerialize(void *,void *,OSSerialize *serializer) {
-	uint64_t q[11] {
-		1,
+	uint64_t q[14] {
+		2,
 		tglEventTimeoutState.calls,
 		tglEventTimeoutState.nativeNonNull,
 		tglEventTimeoutState.nativeNull,
@@ -448,7 +478,10 @@ bool tglEventTimeoutSerialize(void *,void *,OSSerialize *serializer) {
 		tglEventTimeoutState.lastElapsedNs,
 		(static_cast<uint64_t>(tglEventTimeoutState.lastEngine)<<32) | tglEventTimeoutState.lastStampIdx,
 		(static_cast<uint64_t>(tglEventTimeoutState.lastAction)<<32) | tglEventTimeoutState.lastChannelStamp,
-		0
+		0,
+		tglEventTimeoutState.fallbackWaitQueue,
+		tglEventTimeoutState.lastRcsWaitMask,
+		tglEventTimeoutState.lastBcsWaitMask
 	};
 	clock_get_uptime(&q[10]);
 	auto data=OSData::withBytes(q,sizeof(q));if (!data) return false;

@@ -46,6 +46,11 @@ int main() {
 	memcpy(image.data() + resumeOffset, resumeHead, sizeof(resumeHead));
 	memcpy(image.data() + getActiveOffset, getActiveHead, sizeof(getActiveHead));
 	memcpy(image.data() + prepareResetOffset, prepareResetHead, sizeof(prepareResetHead));
+	memcpy(image.data() + cs5GetActiveSlotOffset, cs5GetActiveSlotBytes, sizeof(cs5GetActiveSlotBytes));
+	memcpy(image.data() + moveWaitEntryOffset, moveWaitEntryBytes, sizeof(moveWaitEntryBytes));
+	memcpy(image.data() + moveWaitRevOffset, moveWaitRevBytes, sizeof(moveWaitRevBytes));
+	memcpy(image.data() + moveWaitMaskOffset, moveWaitMaskBytes, sizeof(moveWaitMaskBytes));
+	memcpy(image.data() + evalWaitClearOffset, evalWaitClearBytes, sizeof(evalWaitClearBytes));
 	memcpy(image.data() + lutOffset, TGLSameEngineWait::table, TGLSameEngineWait::tableSize);
 	memcpy(image.data() + lutSciOffset, TGLSameEngineWait::sciTable, TGLSameEngineWait::tableSize);
 	assert(qualified(image.data()));
@@ -56,6 +61,11 @@ int main() {
 			{resumeOffset, sizeof(resumeHead)},
 			{getActiveOffset, sizeof(getActiveHead)},
 			{prepareResetOffset, sizeof(prepareResetHead)},
+			{cs5GetActiveSlotOffset, sizeof(cs5GetActiveSlotBytes)},
+			{moveWaitEntryOffset, sizeof(moveWaitEntryBytes)},
+			{moveWaitRevOffset, sizeof(moveWaitRevBytes)},
+			{moveWaitMaskOffset, sizeof(moveWaitMaskBytes)},
+			{evalWaitClearOffset, sizeof(evalWaitClearBytes)},
 			{lutOffset, TGLSameEngineWait::tableSize},
 			{lutSciOffset, TGLSameEngineWait::tableSize}})
 		for (size_t i = 0; i < size; ++i) {
@@ -64,5 +74,60 @@ int main() {
 			image[at + i] ^= 1;
 		}
 	assert(qualified(image.data()));
-	puts("event timeout: engine LUT, display guard, streak window, BCS/repeated fallback, exact bytes");
+
+	// rescueStreamer: alternate ExecList slot and software WaitQueue promotion.
+	alignas(16) uint8_t cs[0x1C80] {}, item0[0x40] {}, item1[0x40] {}, ctx[0x100] {}, chan[0x40] {};
+	*reinterpret_cast<void **>(item0) = ctx;
+	*reinterpret_cast<void **>(ctx + 0xB8) = chan;
+	Action act = Action::None;
+
+	// Invalid activeSlot (>1) refuses rescue.
+	uint32_t badSlot = 2;
+	memcpy(cs + csActiveSlotOffset, &badSlot, 4);
+	assert(rescueStreamer(cs, 1, act) == nullptr && act == Action::None);
+
+	// Alternate ExecList slot promotion.
+	memset(cs, 0, sizeof(cs));
+	void *pItem0 = item0;
+	memcpy(cs + csExecListOffset + 16, &pItem0, sizeof(pItem0)); // slot 1 non-empty while activeSlot == 0
+	assert(rescueStreamer(cs, 1, act) == chan && act == Action::FallbackAltSlot);
+	uint32_t slotAfter = 0;
+	memcpy(&slotAfter, cs + csActiveSlotOffset, 4);
+	assert(slotAfter == 1);
+
+	// Software WaitQueue promotion (semaphore wait on stamp 24 by stamp 1).
+	memset(cs, 0, sizeof(cs));
+	uint32_t itemAge = 7, itemFlags = 0x20;
+	memcpy(item0 + 0x0C, &itemAge, 4);
+	memcpy(item0 + 0x1C, &itemFlags, 4);
+	uint64_t waitMask = 1ULL << 1;
+	uint64_t revMask = (1ULL << 1) | (1ULL << 6);
+	memcpy(cs + csWaitMaskOffset, &waitMask, 8);
+	memcpy(cs + csWaitRevOffset + 24 * 64, &revMask, 8);
+	auto *entry = cs + csWaitEntriesOffset + 1 * 32;
+	void *pItem1 = item1;
+	uint32_t waitWord = 0x00010018U; // waitStampIdx=24, flag bit 0 (0x10000)
+	uint32_t waitVal = 0x1234U;
+	memcpy(entry + 0x00, &pItem0, sizeof(pItem0));
+	memcpy(entry + 0x08, &waitWord, 4);
+	memcpy(entry + 0x0C, &waitVal, 4);
+	memcpy(entry + 0x10, &pItem1, sizeof(pItem1));
+	assert(rescueStreamer(cs, 1, act) == chan && act == Action::FallbackWaitQueue);
+	void *exec0 = nullptr, *exec1 = nullptr;
+	memcpy(&exec0, cs + csExecListOffset, sizeof(exec0));
+	memcpy(&exec1, cs + csExecListOffset + 8, sizeof(exec1));
+	assert(exec0 == item0 && exec1 == item1);
+	memcpy(&waitMask, cs + csWaitMaskOffset, 8);
+	memcpy(&revMask, cs + csWaitRevOffset + 24 * 64, 8);
+	assert(waitMask == 0 && revMask == (1ULL << 6));
+	memcpy(&itemAge, item0 + 0x0C, 4);
+	memcpy(&itemFlags, item0 + 0x1C, 4);
+	assert(itemAge == 0 && (itemFlags & 0x30U) == 0x10U);
+	void *entryAfter = nullptr;
+	uint32_t entryWordAfter = 0, entryValAfter = 0;
+	memcpy(&entryAfter, entry + 0x00, sizeof(entryAfter));
+	memcpy(&entryWordAfter, entry + 0x08, 4);
+	memcpy(&entryValAfter, entry + 0x0C, 4);
+	assert(entryAfter == nullptr && (entryWordAfter & 0x3FFFFU) == 0xFFFFU && entryValAfter == 0xFFFFFFFFU);
+	puts("event timeout: engine LUT, display guard, streak window, BCS/repeated/AltSlot/WaitQueue rescue, exact bytes");
 }
