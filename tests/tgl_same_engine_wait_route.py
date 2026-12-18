@@ -58,7 +58,7 @@ int main() {
     assert(blitOriginals == 1 && !tglSameEngineBlitSkips);
     ring[0x40] = 0;
     // Installed, no recovery yet: every wait is native.
-    tglSameEngineReady = true; tglSameEngineWindow = 600; clockNow = 1000;
+    tglSameEngineReady = true; tglSameEngineWindow = 600; tglDeadWaitWindow = 300; clockNow = 1000;
     tglMainWaitForSemaphore(ring, 0x7264, 13); assert(originals == 2 && !tglSameEngineSkips);
     // A recovery arms the window: same-engine waits are left out, others kept.
     tglArmSameEngineWindow(); assert(tglSameEngineUntil == 1600 && tglSameEngineArms == 1);
@@ -78,7 +78,12 @@ int main() {
     ring[0x40] = 0;
     clockNow = 2000; tglArmSameEngineWindow(); assert(tglSameEngineUntil == 2600 && tglSameEngineArms == 2);
     tglMainWaitForSemaphore(ring, 0x7267, 13); assert(originals == 6 && tglSameEngineSkips == 4);
-    puts("PASS: production same-engine wait wrapper: unarmed native, armed window, blit, cross-engine, SCI table, re-arm");
+    // Dead-wait skip: skips ONLY the exact orphaned cross-engine (index, stamp) pair.
+    clockNow = 3000; tglRecordDeadWait(24, 0x159);
+    tglMainWaitForSemaphore(ring, 0x159, 24); assert(originals == 6 && tglDeadWaitSkips == 1);
+    tglMainWaitForSemaphore(ring, 0x15A, 24); assert(originals == 7 && tglDeadWaitSkips == 1);
+    clockNow = 3300; tglMainWaitForSemaphore(ring, 0x159, 24); assert(originals == 8 && tglDeadWaitSkips == 1);
+    puts("PASS: production same-engine wait wrapper: unarmed native, armed window, blit, cross-engine, dead-wait, SCI table, re-arm");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wxe-same-engine-') as d:

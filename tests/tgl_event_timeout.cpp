@@ -47,6 +47,8 @@ int main() {
 	memcpy(image.data() + getActiveOffset, getActiveHead, sizeof(getActiveHead));
 	memcpy(image.data() + prepareResetOffset, prepareResetHead, sizeof(prepareResetHead));
 	memcpy(image.data() + cs5GetActiveSlotOffset, cs5GetActiveSlotBytes, sizeof(cs5GetActiveSlotBytes));
+	memcpy(image.data() + resetFlip1c3cOffset, resetFlip1c3cBytes, sizeof(resetFlip1c3cBytes));
+	memcpy(image.data() + submitReadOtherSlotOffset, submitReadOtherSlotBytes, sizeof(submitReadOtherSlotBytes));
 	memcpy(image.data() + moveWaitEntryOffset, moveWaitEntryBytes, sizeof(moveWaitEntryBytes));
 	memcpy(image.data() + moveWaitRevOffset, moveWaitRevBytes, sizeof(moveWaitRevBytes));
 	memcpy(image.data() + moveWaitMaskOffset, moveWaitMaskBytes, sizeof(moveWaitMaskBytes));
@@ -62,6 +64,8 @@ int main() {
 			{getActiveOffset, sizeof(getActiveHead)},
 			{prepareResetOffset, sizeof(prepareResetHead)},
 			{cs5GetActiveSlotOffset, sizeof(cs5GetActiveSlotBytes)},
+			{resetFlip1c3cOffset, sizeof(resetFlip1c3cBytes)},
+			{submitReadOtherSlotOffset, sizeof(submitReadOtherSlotBytes)},
 			{moveWaitEntryOffset, sizeof(moveWaitEntryBytes)},
 			{moveWaitRevOffset, sizeof(moveWaitRevBytes)},
 			{moveWaitMaskOffset, sizeof(moveWaitMaskBytes)},
@@ -80,22 +84,23 @@ int main() {
 	*reinterpret_cast<void **>(item0) = ctx;
 	*reinterpret_cast<void **>(ctx + 0xB8) = chan;
 	Action act = Action::None;
+	DeadWait dw {};
 
 	// Invalid activeSlot (>1) refuses rescue.
 	uint32_t badSlot = 2;
 	memcpy(cs + csActiveSlotOffset, &badSlot, 4);
-	assert(rescueStreamer(cs, 1, act) == nullptr && act == Action::None);
+	assert(rescueStreamer(cs, 1, act, &dw) == nullptr && act == Action::None && !dw.valid);
 
-	// Alternate ExecList slot promotion.
+	// Alternate ExecList slot promotion sets fCanSubmit (0x1C3C) = 1.
 	memset(cs, 0, sizeof(cs));
 	void *pItem0 = item0;
 	memcpy(cs + csExecListOffset + 16, &pItem0, sizeof(pItem0)); // slot 1 non-empty while activeSlot == 0
-	assert(rescueStreamer(cs, 1, act) == chan && act == Action::FallbackAltSlot);
+	assert(rescueStreamer(cs, 1, act, &dw) == chan && act == Action::FallbackAltSlot && !dw.valid);
 	uint32_t slotAfter = 0;
 	memcpy(&slotAfter, cs + csActiveSlotOffset, 4);
-	assert(slotAfter == 1);
+	assert(slotAfter == 1 && cs[csCanSubmitOffset] == 1);
 
-	// Software WaitQueue promotion (semaphore wait on stamp 24 by stamp 1).
+	// Software WaitQueue promotion (semaphore wait on stamp 24, val 0x159 by stamp 1) sets fCanSubmit = 1 and reports DeadWait.
 	memset(cs, 0, sizeof(cs));
 	uint32_t itemAge = 7, itemFlags = 0x20;
 	memcpy(item0 + 0x0C, &itemAge, 4);
@@ -107,12 +112,14 @@ int main() {
 	auto *entry = cs + csWaitEntriesOffset + 1 * 32;
 	void *pItem1 = item1;
 	uint32_t waitWord = 0x00010018U; // waitStampIdx=24, flag bit 0 (0x10000)
-	uint32_t waitVal = 0x1234U;
+	uint32_t waitVal = 0x159U;
 	memcpy(entry + 0x00, &pItem0, sizeof(pItem0));
 	memcpy(entry + 0x08, &waitWord, 4);
 	memcpy(entry + 0x0C, &waitVal, 4);
 	memcpy(entry + 0x10, &pItem1, sizeof(pItem1));
-	assert(rescueStreamer(cs, 1, act) == chan && act == Action::FallbackWaitQueue);
+	assert(rescueStreamer(cs, 1, act, &dw) == chan && act == Action::FallbackWaitQueue);
+	assert(dw.valid && dw.stampIdx == 24 && dw.stampVal == 0x159U);
+	assert(cs[csCanSubmitOffset] == 1);
 	void *exec0 = nullptr, *exec1 = nullptr;
 	memcpy(&exec0, cs + csExecListOffset, sizeof(exec0));
 	memcpy(&exec1, cs + csExecListOffset + 8, sizeof(exec1));

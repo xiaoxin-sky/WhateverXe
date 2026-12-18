@@ -43,6 +43,8 @@ void mockGetActive(void *, uint32_t e, void **c0, uint64_t *el, void **c1) {
 }
 void mockHalt(void *, uint32_t e) { ++halts[e]; }
 void mockResumeCs(void *, uint32_t e) { ++csResumes[e]; }
+int deadWaitRecords; uint32_t lastDeadIdx, lastDeadStamp;
+void tglRecordDeadWait(uint32_t idx, uint32_t st) { ++deadWaitRecords; lastDeadIdx = idx; lastDeadStamp = st; }
 namespace {
 ''' + body + r'''
 }
@@ -116,12 +118,16 @@ int main() {
     assert(tglEventTimeoutState.fallbackRepeated == 1);
 
     // 5. WaitQueue deadlock on RCS (both getActiveContexts == nullptr):
-    //    1st timeout records waitMask and returns nullptr; 2nd rescues RCS WaitQueue[1] into fExecList.
+    //    1st timeout records waitMask and returns nullptr; 2nd rescues RCS WaitQueue[1] into fExecList,
+    //    sets cs+0x1C3C=1 (preventing submitExecList NULL panic), and records deadWait (24, 0x159).
     resetCounters(); clockNow = 200000; origAdvance = 3200; origReturn = nullptr;
     uint64_t rcsMask = 1ULL << 1;
     memcpy(rcsCs + 0x3C0, &rcsMask, 8);
     void *pRcsItem = rcsItem;
+    uint32_t waitWord = 0x00010018U, waitVal = 0x159U;
     memcpy(rcsCs + 0x1400 + 1 * 32, &pRcsItem, sizeof(pRcsItem));
+    memcpy(rcsCs + 0x1400 + 1 * 32 + 0x08, &waitWord, 4);
+    memcpy(rcsCs + 0x1400 + 1 * 32 + 0x0C, &waitVal, 4);
     assert(tglEventTimeout(em, 1) == nullptr);
     assert(tglEventTimeoutState.lastRcsWaitMask == rcsMask && resumes == 1);
     pauses = resumes = 0; memset(halts, 0, sizeof(halts)); memset(csResumes, 0, sizeof(csResumes)); memset(prepares, 0, sizeof(prepares));
@@ -129,6 +135,7 @@ int main() {
     assert(tglEventTimeout(em, 1) == rcsChan);
     assert(pauses == 1 && resumes == 0 && halts[0] == 1 && csResumes[0] == 0 && prepares[0] == 1);
     assert(tglEventTimeoutState.fallbackWaitQueue == 1);
+    assert(rcsCs[0x1C3C] == 1 && deadWaitRecords == 1 && lastDeadIdx == 24 && lastDeadStamp == 0x159U);
     void *promoted = nullptr; memcpy(&promoted, rcsCs + 0x30, sizeof(promoted));
     assert(promoted == rcsItem);
 
@@ -186,6 +193,8 @@ if len(sys.argv) > 1:
         ('getActiveHead', 'getActiveOffset', header),
         ('prepareResetHead', 'prepareResetOffset', header),
         ('cs5GetActiveSlotBytes', 'cs5GetActiveSlotOffset', header),
+        ('resetFlip1c3cBytes', 'resetFlip1c3cOffset', header),
+        ('submitReadOtherSlotBytes', 'submitReadOtherSlotOffset', header),
         ('moveWaitEntryBytes', 'moveWaitEntryOffset', header),
         ('moveWaitRevBytes', 'moveWaitRevOffset', header),
         ('moveWaitMaskBytes', 'moveWaitMaskOffset', header),

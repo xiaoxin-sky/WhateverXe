@@ -29,6 +29,7 @@ constexpr uint32_t tableSize = 64;
 constexpr uint32_t lastIndex = 0x3B;         // donor: index > 59 has no engine table entry
 constexpr uint32_t singleChannelMask = 0x18000; // SingleChannelIndex bits in owner+0x1190
 constexpr uint64_t windowNs = 300ULL * 1000 * 1000 * 1000;
+constexpr uint64_t deadWaitWindowNs = 60ULL * 1000 * 1000 * 1000;
 
 // Prologue copied by the Lilu trampoline: push/mov/push only, no RIP-relative.
 constexpr uint8_t waitHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x38};
@@ -81,6 +82,16 @@ inline uint64_t armUntil(uint64_t now, uint64_t window) {
 // until == 0 means no recovery has armed the window in this boot.
 inline bool skip(uint64_t now, uint64_t until, uint64_t flags, uint32_t index, uint8_t ringEngine) {
 	return until && now < until && sameEngine(flags, index, ringEngine);
+}
+
+inline uint64_t packDeadWait(uint32_t index, uint32_t stamp) {
+	return (static_cast<uint64_t>(index) << 32) | stamp;
+}
+
+// Skips only polls targeting the exact orphaned (index, stamp) that triggered
+// a WaitQueue rescue, for a bounded window. All other cross-engine waits stay native.
+inline bool skipDeadWait(uint64_t now, uint64_t until, uint64_t packed, uint32_t index, uint32_t stamp) {
+	return until && now < until && packed == packDeadWait(index, stamp);
 }
 }
 #endif

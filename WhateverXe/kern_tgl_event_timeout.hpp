@@ -36,12 +36,14 @@ constexpr uint32_t resumeOffset = 0x56A2E;         // IGScheduler::resumeCommand
 constexpr uint32_t getActiveOffset = 0x380EC;      // IGScheduler5::getActiveContexts(...)
 constexpr uint32_t prepareResetOffset = 0x390D8;   // IGScheduler5::prepareGPUReset(IGHwCsType)
 constexpr uint32_t cs5GetActiveSlotOffset = 0x3A32A; // cs->fActiveSlot (+0x50) and fExecList (+0x30)
-constexpr uint32_t moveWaitEntryOffset = 0x3C4AE;  // moveItemToWaitQueue: cs+0x1400
-constexpr uint32_t moveWaitRevOffset = 0x3C514;    // moveItemToWaitQueue: cs+0x400
-constexpr uint32_t moveWaitMaskOffset = 0x3C5C1;   // moveItemToWaitQueue: cs+0x3C0
-constexpr uint32_t evalWaitClearOffset = 0x3B925;  // evalWaitQueue: clear cs+0x3C0
-constexpr uint32_t lutSciOffset = 0xA0280;         // IG_STAMP_INDEX_TO_HWCS_LUT_SCI (in eventTimeout)
-constexpr uint32_t lutOffset = 0xA0290;            // IG_STAMP_INDEX_TO_HWCS_LUT (in eventTimeout)
+constexpr uint32_t resetFlip1c3cOffset = 0x3A507;    // processGPUReset: cmpb $0, 0x1c3c(%r14) -> flip fActiveSlot
+constexpr uint32_t submitReadOtherSlotOffset = 0x3A695; // submitExecList: reads fExecList[1 - fActiveSlot][0]
+constexpr uint32_t moveWaitEntryOffset = 0x3C4AE;    // moveItemToWaitQueue: cs+0x1400
+constexpr uint32_t moveWaitRevOffset = 0x3C514;      // moveItemToWaitQueue: cs+0x400
+constexpr uint32_t moveWaitMaskOffset = 0x3C5C1;     // moveItemToWaitQueue: cs+0x3C0
+constexpr uint32_t evalWaitClearOffset = 0x3B925;    // evalWaitQueue: clear cs+0x3C0
+constexpr uint32_t lutSciOffset = 0xA0280;           // IG_STAMP_INDEX_TO_HWCS_LUT_SCI (in eventTimeout)
+constexpr uint32_t lutOffset = 0xA0290;              // IG_STAMP_INDEX_TO_HWCS_LUT (in eventTimeout)
 
 constexpr uint32_t schedStreamerTableOffset = 0xCA0; // IGScheduler5::fCommandStreamers[engine]
 constexpr uint32_t csExecListOffset = 0x30;          // IGHardwareCommandStreamer5::fExecList[2][2]
@@ -49,6 +51,7 @@ constexpr uint32_t csActiveSlotOffset = 0x50;        // IGHardwareCommandStreame
 constexpr uint32_t csWaitMaskOffset = 0x3C0;         // IGHardwareCommandStreamer5::fWaitMask
 constexpr uint32_t csWaitRevOffset = 0x400;          // reverse wake bitmaps [64] (stride 64)
 constexpr uint32_t csWaitEntriesOffset = 0x1400;     // WaitQueueEntry[64] (stride 32)
+constexpr uint32_t csCanSubmitOffset = 0x1C3C;       // IGHardwareCommandStreamer5::fCanSubmit (1 -> processGPUReset flips slot)
 
 constexpr uint64_t minProgressWaitNs = 2ULL * 1000 * 1000 * 1000; // 2 s: rules out early return
 constexpr uint64_t repeatWindowNs = 15ULL * 1000 * 1000 * 1000;   // 15 s: consecutive null window
@@ -72,6 +75,10 @@ constexpr uint8_t prepareResetHead[] {
 	0x55,0x48,0x89,0xE5,0x5D,0xC3};
 constexpr uint8_t cs5GetActiveSlotBytes[] {
 	0x8B,0x47,0x50,0x48,0xC1,0xE0,0x04,0x48,0x8B,0x44,0x07,0x30};
+constexpr uint8_t resetFlip1c3cBytes[] {
+	0x41,0x80,0xBE,0x3C,0x1C,0x00,0x00,0x00,0x74,0x0D,0xB8,0x01,0x00,0x00,0x00,0x41,0x2B,0x46,0x50,0x41};
+constexpr uint8_t submitReadOtherSlotBytes[] {
+	0xB8,0x01,0x00,0x00,0x00,0x2B,0x47,0x50,0x48,0xC1,0xE0,0x04,0x48,0x8B,0x4C,0x07,0x30};
 constexpr uint8_t moveWaitEntryBytes[] {0x4D,0x89,0xAC,0x1E,0x00,0x14,0x00,0x00};
 constexpr uint8_t moveWaitRevBytes[] {0x48,0x09,0xB4,0xD0,0x00,0x04,0x00,0x00};
 constexpr uint8_t moveWaitMaskBytes[] {0x49,0x09,0x94,0xC7,0xC0,0x03,0x00,0x00};
@@ -85,6 +92,8 @@ inline bool qualified(const uint8_t *image) {
 		!memcmp(image + getActiveOffset, getActiveHead, sizeof(getActiveHead)) &&
 		!memcmp(image + prepareResetOffset, prepareResetHead, sizeof(prepareResetHead)) &&
 		!memcmp(image + cs5GetActiveSlotOffset, cs5GetActiveSlotBytes, sizeof(cs5GetActiveSlotBytes)) &&
+		!memcmp(image + resetFlip1c3cOffset, resetFlip1c3cBytes, sizeof(resetFlip1c3cBytes)) &&
+		!memcmp(image + submitReadOtherSlotOffset, submitReadOtherSlotBytes, sizeof(submitReadOtherSlotBytes)) &&
 		!memcmp(image + moveWaitEntryOffset, moveWaitEntryBytes, sizeof(moveWaitEntryBytes)) &&
 		!memcmp(image + moveWaitRevOffset, moveWaitRevBytes, sizeof(moveWaitRevBytes)) &&
 		!memcmp(image + moveWaitMaskOffset, moveWaitMaskBytes, sizeof(moveWaitMaskBytes)) &&
@@ -180,13 +189,21 @@ inline uint64_t readWaitMask(void *cs) {
 	return mask;
 }
 
+struct DeadWait {
+	bool valid {};
+	uint32_t stampIdx {};
+	uint32_t stampVal {};
+};
+
 // Called only while scheduler is paused, streamer is halted, and
 // fExecList[fActiveSlot][0] is nullptr. Promotes either the alternate ExecList
 // slot or a stalled WaitQueue entry (matching evalWaitQueue's pop/cleanup at
-// 0x3b864..0x3b971) into fExecList[fActiveSlot] so processGPUReset() (0x3a396)
-// sees the hung item and completes hardware reset/replay.
-inline void *rescueStreamer(void *cs, int32_t preferredStamp, Action &actionOut) {
+// 0x3b864..0x3b971) into fExecList[fActiveSlot] and sets cs+0x1C3C = 1 so
+// processGPUReset() (0x3a507) flips fActiveSlot and submitExecList(0x80)
+// (0x3a695) always reads the promoted non-null item instead of NULL.
+inline void *rescueStreamer(void *cs, int32_t preferredStamp, Action &actionOut, DeadWait *deadWaitOut = nullptr) {
 	actionOut = Action::None;
+	if (deadWaitOut) *deadWaitOut = {};
 	if (!cs) return nullptr;
 	auto *csBytes = static_cast<uint8_t *>(cs);
 	uint32_t activeSlot = 0;
@@ -202,6 +219,7 @@ inline void *rescueStreamer(void *cs, int32_t preferredStamp, Action &actionOut)
 		void *channel = ctx ? *reinterpret_cast<void **>(static_cast<uint8_t *>(ctx) + 0xB8) : nullptr;
 		if (channel) {
 			memcpy(csBytes + csActiveSlotOffset, &otherSlot, sizeof(otherSlot));
+			csBytes[csCanSubmitOffset] = 1;
 			actionOut = Action::FallbackAltSlot;
 			return channel;
 		}
@@ -241,6 +259,13 @@ inline void *rescueStreamer(void *cs, int32_t preferredStamp, Action &actionOut)
 		itemFlags = (itemFlags & ~0x30U) | nextState;
 		memcpy(static_cast<uint8_t *>(item0) + 0x1C, &itemFlags, sizeof(itemFlags));
 		const uint16_t waitStampIdx = static_cast<uint16_t>(waitWord0 & 0xFFFFU);
+		if (deadWaitOut && waitStampIdx <= TGLSameEngineWait::lastIndex) {
+			uint32_t waitStampVal = 0;
+			memcpy(&waitStampVal, entry + 0x0C, sizeof(waitStampVal));
+			deadWaitOut->valid = true;
+			deadWaitOut->stampIdx = waitStampIdx;
+			deadWaitOut->stampVal = waitStampVal;
+		}
 		if (waitStampIdx < 64) {
 			auto *revPtr = csBytes + csWaitRevOffset + static_cast<size_t>(waitStampIdx) * 64;
 			uint64_t revMask = 0;
@@ -252,6 +277,7 @@ inline void *rescueStreamer(void *cs, int32_t preferredStamp, Action &actionOut)
 
 	memcpy(csBytes + csExecListOffset + static_cast<size_t>(activeSlot) * 16, &item0, sizeof(item0));
 	memcpy(csBytes + csExecListOffset + static_cast<size_t>(activeSlot) * 16 + 8, &item1, sizeof(item1));
+	csBytes[csCanSubmitOffset] = 1;
 	waitMask &= ~(1ULL << targetIdx);
 	memcpy(csBytes + csWaitMaskOffset, &waitMask, sizeof(waitMask));
 

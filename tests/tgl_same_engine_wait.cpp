@@ -30,6 +30,12 @@ int main() {
 	assert(!skip(1600, until, 0, 13, 0) && !skip(5000, until, 0, 13, 0));
 	assert(!skip(1000, until, 0, 24, 0));
 	assert(armUntil(UINT64_MAX - 5, 600) == UINT64_MAX && armUntil(0, 0) == 0);
+	const uint64_t deadPacked = packDeadWait(24, 0x159);
+	assert(skipDeadWait(1000, 1600, deadPacked, 24, 0x159));
+	assert(!skipDeadWait(1000, 1600, deadPacked, 24, 0x15A));
+	assert(!skipDeadWait(1000, 1600, deadPacked, 25, 0x159));
+	assert(!skipDeadWait(1600, 1600, deadPacked, 24, 0x159));
+	assert(!skipDeadWait(1000, 0, deadPacked, 24, 0x159));
 
 	// Qualification reads every byte the hook depends on, and only those.
 	std::vector<uint8_t> image(tableOffset + tableSize, 0xCC);

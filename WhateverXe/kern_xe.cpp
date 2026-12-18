@@ -307,30 +307,60 @@ uintptr_t tglOrigMainWait {};
 uintptr_t tglOrigBlitWait {};
 bool tglSameEngineReady {};
 uint64_t tglSameEngineWindow {}, tglSameEngineUntil {};
-uint32_t tglSameEngineArms {}, tglSameEngineSkips {}, tglSameEngineBlitSkips {};
+uint64_t tglDeadWaitWindow {}, tglDeadWaitUntil {}, tglDeadWaitPacked {};
+uint32_t tglSameEngineArms {}, tglSameEngineSkips {}, tglSameEngineBlitSkips {}, tglDeadWaitSkips {};
+void tglRecordDeadWait(uint32_t index,uint32_t stamp) {
+	if (!tglSameEngineReady || !tglDeadWaitWindow) return;
+	uint64_t now {};clock_get_uptime(&now);
+	__atomic_store_n(&tglDeadWaitUntil,0ULL,__ATOMIC_RELEASE);
+	__atomic_store_n(&tglDeadWaitPacked,TGLSameEngineWait::packDeadWait(index,stamp),__ATOMIC_RELAXED);
+	__atomic_store_n(&tglDeadWaitUntil,TGLSameEngineWait::armUntil(now,tglDeadWaitWindow),__ATOMIC_RELEASE);
+}
 void tglMainWaitForSemaphore(void *ring,uint32_t stamp,uint32_t index) {
 	const auto until=__atomic_load_n(&tglSameEngineUntil,__ATOMIC_ACQUIRE);
-	if (until) {
-		auto r=static_cast<uint8_t *>(ring);
-		auto owner=*reinterpret_cast<uint8_t **>(r+0x10);
-		uint64_t flags {},now {};memcpy(&flags,owner+0x1190,sizeof(flags));clock_get_uptime(&now);
-		if (TGLSameEngineWait::skip(now,until,flags,index,r[0x40])) {
-			__atomic_fetch_add(&tglSameEngineSkips,1,__ATOMIC_RELAXED);
-			return;
+	const auto deadUntil=__atomic_load_n(&tglDeadWaitUntil,__ATOMIC_ACQUIRE);
+	if (until || deadUntil) {
+		uint64_t now {};clock_get_uptime(&now);
+		if (deadUntil) {
+			const auto packed=__atomic_load_n(&tglDeadWaitPacked,__ATOMIC_RELAXED);
+			if (TGLSameEngineWait::skipDeadWait(now,deadUntil,packed,index,stamp)) {
+				__atomic_fetch_add(&tglDeadWaitSkips,1,__ATOMIC_RELAXED);
+				return;
+			}
+		}
+		if (until) {
+			auto r=static_cast<uint8_t *>(ring);
+			auto owner=*reinterpret_cast<uint8_t **>(r+0x10);
+			uint64_t flags {};memcpy(&flags,owner+0x1190,sizeof(flags));
+			if (TGLSameEngineWait::skip(now,until,flags,index,r[0x40])) {
+				__atomic_fetch_add(&tglSameEngineSkips,1,__ATOMIC_RELAXED);
+				return;
+			}
 		}
 	}
 	FunctionCast(tglMainWaitForSemaphore,tglOrigMainWait)(ring,stamp,index);
 }
 void tglBlitWaitForSemaphore(void *ring,uint32_t stamp,uint32_t index) {
 	const auto until=__atomic_load_n(&tglSameEngineUntil,__ATOMIC_ACQUIRE);
-	if (until) {
-		auto r=static_cast<uint8_t *>(ring);
-		auto owner=*reinterpret_cast<uint8_t **>(r+0x10);
-		uint64_t flags {},now {};memcpy(&flags,owner+0x1190,sizeof(flags));clock_get_uptime(&now);
-		if (TGLSameEngineWait::skip(now,until,flags,index,r[0x40])) {
-			__atomic_fetch_add(&tglSameEngineSkips,1,__ATOMIC_RELAXED);
-			__atomic_fetch_add(&tglSameEngineBlitSkips,1,__ATOMIC_RELAXED);
-			return;
+	const auto deadUntil=__atomic_load_n(&tglDeadWaitUntil,__ATOMIC_ACQUIRE);
+	if (until || deadUntil) {
+		uint64_t now {};clock_get_uptime(&now);
+		if (deadUntil) {
+			const auto packed=__atomic_load_n(&tglDeadWaitPacked,__ATOMIC_RELAXED);
+			if (TGLSameEngineWait::skipDeadWait(now,deadUntil,packed,index,stamp)) {
+				__atomic_fetch_add(&tglDeadWaitSkips,1,__ATOMIC_RELAXED);
+				return;
+			}
+		}
+		if (until) {
+			auto r=static_cast<uint8_t *>(ring);
+			auto owner=*reinterpret_cast<uint8_t **>(r+0x10);
+			uint64_t flags {};memcpy(&flags,owner+0x1190,sizeof(flags));
+			if (TGLSameEngineWait::skip(now,until,flags,index,r[0x40])) {
+				__atomic_fetch_add(&tglSameEngineSkips,1,__ATOMIC_RELAXED);
+				__atomic_fetch_add(&tglSameEngineBlitSkips,1,__ATOMIC_RELAXED);
+				return;
+			}
 		}
 	}
 	FunctionCast(tglBlitWaitForSemaphore,tglOrigBlitWait)(ring,stamp,index);
@@ -342,9 +372,10 @@ void tglArmSameEngineWindow() {
 	__atomic_fetch_add(&tglSameEngineArms,1,__ATOMIC_RELAXED);
 }
 bool tglSameEngineSerialize(void *,void *,OSSerialize *serializer) {
-	uint64_t q[7] {1,tglSameEngineWindow,__atomic_load_n(&tglSameEngineUntil,__ATOMIC_ACQUIRE),
+	uint64_t q[8] {1,tglSameEngineWindow,__atomic_load_n(&tglSameEngineUntil,__ATOMIC_ACQUIRE),
 		__atomic_load_n(&tglSameEngineArms,__ATOMIC_RELAXED),__atomic_load_n(&tglSameEngineSkips,__ATOMIC_RELAXED),
-		0,__atomic_load_n(&tglSameEngineBlitSkips,__ATOMIC_RELAXED)};
+		0,__atomic_load_n(&tglSameEngineBlitSkips,__ATOMIC_RELAXED),
+		__atomic_load_n(&tglDeadWaitSkips,__ATOMIC_RELAXED)};
 	clock_get_uptime(&q[5]);
 	auto data=OSData::withBytes(q,sizeof(q));if (!data) return false;
 	const bool ok=data->serialize(serializer);data->release();return ok;
@@ -420,8 +451,10 @@ void *tglEventTimeout(void *em,int32_t stampIdx) {
 	}
 	if (!ctx0 && !ctx1 && streak>=TGLEventTimeout::repeatThreshold) {
 		TGLEventTimeout::Action rescueAct=TGLEventTimeout::Action::None;
+		TGLEventTimeout::DeadWait deadWait {};
 		void *cs=TGLEventTimeout::streamerForEngine(scheduler,engine);
-		if (void *rescued=TGLEventTimeout::rescueStreamer(cs,stampIdx,rescueAct)) {
+		if (void *rescued=TGLEventTimeout::rescueStreamer(cs,stampIdx,rescueAct,&deadWait)) {
+			if (deadWait.valid) tglRecordDeadWait(deadWait.stampIdx,deadWait.stampVal);
 			++tglEventTimeoutState.fallbackWaitQueue;
 			tglEventTimeoutState.lastAction=static_cast<uint32_t>(rescueAct);
 			tglEventTimeoutState.lastChannelStamp=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(rescued)+0x20);
@@ -451,7 +484,9 @@ void *tglEventTimeout(void *em,int32_t stampIdx) {
 		}
 		if (!bcsCtx0 && !bcsCtx1 && streak>=TGLEventTimeout::repeatThreshold) {
 			TGLEventTimeout::Action rescueAct=TGLEventTimeout::Action::None;
-			if (void *rescued=TGLEventTimeout::rescueStreamer(bcsStreamer,-1,rescueAct)) {
+			TGLEventTimeout::DeadWait deadWait {};
+			if (void *rescued=TGLEventTimeout::rescueStreamer(bcsStreamer,-1,rescueAct,&deadWait)) {
+				if (deadWait.valid) tglRecordDeadWait(deadWait.stampIdx,deadWait.stampVal);
 				++tglEventTimeoutState.fallbackWaitQueue;
 				tglEventTimeoutState.lastAction=static_cast<uint32_t>(rescueAct);
 				tglEventTimeoutState.lastChannelStamp=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(rescued)+0x20);
@@ -11627,6 +11662,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				patcher.clearError();
 				if (sameEngineOK) {
 					nanoseconds_to_absolutetime(TGLSameEngineWait::windowNs,&tglSameEngineWindow);
+					nanoseconds_to_absolutetime(TGLSameEngineWait::deadWaitWindowNs,&tglDeadWaitWindow);
 					KernelPatcher::RouteRequest hook[] {{mainWait,tglMainWaitForSemaphore,tglOrigMainWait}};
 					sameEngineOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
